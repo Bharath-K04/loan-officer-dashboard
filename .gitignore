@@ -1,0 +1,6 @@
+venv/
+__pycache__/
+*.pyc
+backend/loans.db
+requirements-full.txt
+.claude/
