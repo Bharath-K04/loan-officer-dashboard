@@ -1,27 +1,62 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Loan Officer Dashboard</title>
   <style>
-    body { font-family: Arial, sans-serif; max-width: 900px; margin: 40px auto; padding: 0 20px; }
-    form { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 30px; }
-    label { display: flex; flex-direction: column; font-size: 14px; }
-    input, select { padding: 6px; margin-top: 4px; }
-    button { padding: 8px 14px; background: #2563eb; color: white; border: none; border-radius: 4px; cursor: pointer; }
-    #loan-form button { grid-column: span 2; padding: 10px; }
-    table { width: 100%; border-collapse: collapse; margin-top: 20px; }
-    th, td { border: 1px solid #ddd; padding: 8px; text-align: left; font-size: 14px; }
-    th { background: #f5f5f5; }
-    .approved { color: green; font-weight: bold; }
-    .rejected { color: #b91c1c; font-weight: bold; }
-    .reject-btn { background: #b91c1c; margin-left: 6px; }
-    #login-section { max-width: 300px; }
+    :root { --blue:#2563eb; --green:#15803d; --red:#b91c1c; --amber:#b45309; --border:#e5e7eb; --muted:#6b7280; }
+    * { box-sizing: border-box; }
+    body { font-family: "Segoe UI", Arial, sans-serif; margin: 0; background: #f3f4f6; color: #111827; }
+    .container { max-width: 1150px; margin: 0 auto; padding: 24px 20px; }
+    .card { background: white; border: 1px solid var(--border); border-radius: 10px; padding: 20px; }
+    h1 { margin: 0; font-size: 22px; }
+    h2 { margin-top: 0; font-size: 18px; }
+    h3 { margin-bottom: 6px; }
+    button { padding: 8px 14px; background: var(--blue); color: white; border: none; border-radius: 6px; cursor: pointer; font-size: 14px; }
+    button.secondary { background: white; color: #111827; border: 1px solid var(--border); }
+    button.approve { background: var(--green); }
+    button.reject { background: var(--red); margin-left: 6px; }
+    label { display: flex; flex-direction: column; font-size: 13px; color: #374151; }
+    input, select { padding: 8px; margin-top: 4px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 14px; }
+
+    #login-section { max-width: 340px; margin: 80px auto; }
+    #login-form { display: flex; flex-direction: column; gap: 12px; }
+
+    .topbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+    .tab-btn { background: white; color: #374151; border: 1px solid var(--border); }
+    .tab-btn.active { background: var(--blue); color: white; border-color: var(--blue); }
+
+    #message { display: none; background: #dbeafe; color: #1e3a8a; padding: 10px 14px; border-radius: 6px; margin-bottom: 14px; }
+
+    .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 16px; }
+    .stat { background: white; border: 1px solid var(--border); border-radius: 10px; padding: 14px 18px; }
+    .stat .num { font-size: 28px; font-weight: 700; }
+    .stat .lbl { color: var(--muted); font-size: 13px; }
+
+    table { width: 100%; border-collapse: collapse; }
+    th, td { border-bottom: 1px solid var(--border); padding: 10px 8px; text-align: left; font-size: 13px; vertical-align: top; }
+    th { background: #f9fafb; }
+    td ul { margin: 4px 0 0; padding-left: 18px; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+    .badge.pending { background: #fef3c7; color: var(--amber); }
+    .badge.approved { background: #dcfce7; color: var(--green); }
+    .badge.rejected { background: #fee2e2; color: var(--red); }
+
+    #loan-form { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 14px; }
+    #loan-form button { grid-column: span 3; padding: 11px; }
+
+    .support-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .rule { border-left: 4px solid var(--blue); background: #f9fafb; padding: 8px 12px; margin-bottom: 8px; border-radius: 4px; }
   </style>
 </head>
 <body>
 
-  <div id="login-section">
+  <div id="login-section" class="card">
     <h1>Officer Login</h1>
+    <p class="muted">Sign in to review and submit loan applications.</p>
     <form id="login-form">
       <label>Username <input type="text" name="username" required></label>
       <label>Password <input type="password" name="password" required></label>
@@ -29,58 +64,115 @@
     </form>
   </div>
 
-  <div id="dashboard-section" style="display:none;">
-    <button id="logout-btn" style="float:right;">Log Out</button>
-    <h1>Loan Officer Dashboard</h1>
+  <div id="app-section" class="container" style="display:none;">
+    <div class="topbar">
+      <h1>Loan Officer Dashboard</h1>
+      <button id="logout-btn" class="secondary">Log Out</button>
+    </div>
 
-    <h2>New Application</h2>
-    <form id="loan-form">
-      <label>Gender
-        <select name="Gender"><option>Male</option><option>Female</option></select>
-      </label>
-      <label>Married
-        <select name="Married"><option>Yes</option><option>No</option></select>
-      </label>
-      <label>Dependents
-        <select name="Dependents"><option>0</option><option>1</option><option>2</option><option>3+</option></select>
-      </label>
-      <label>Education
-        <select name="Education"><option>Graduate</option><option>Not Graduate</option></select>
-      </label>
-      <label>Self Employed
-        <select name="Self_Employed"><option>No</option><option>Yes</option></select>
-      </label>
-      <label>Property Area
-        <select name="Property_Area"><option>Urban</option><option>Semiurban</option><option>Rural</option></select>
-      </label>
-      <label>Applicant Income
-        <input type="number" name="ApplicantIncome" required>
-      </label>
-      <label>Coapplicant Income
-        <input type="number" name="CoapplicantIncome" required>
-      </label>
-      <label>Loan Amount
-        <input type="number" name="LoanAmount" required>
-      </label>
-      <label>Loan Amount Term
-        <input type="number" name="Loan_Amount_Term" required>
-      </label>
-      <label>Credit History (0 or 1)
-        <select name="Credit_History"><option>1</option><option>0</option></select>
-      </label>
-      <button type="submit">Submit Application</button>
-    </form>
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="dashboard">Dashboard</button>
+      <button class="tab-btn" data-tab="new">New Loan Application</button>
+      <button class="tab-btn" data-tab="support">Support</button>
+    </div>
 
-    <h2>Applications</h2>
-    <table>
-      <thead>
-        <tr>
-          <th>ID</th><th>Income</th><th>Loan Amt</th><th>Model Decision</th>
-          <th>Confidence</th><th>Officer Decision</th><th>Actions</th>
-        </tr>
-      </thead>
-      <tbody id="applications-body"></tbody>
-    </table>
+    <div id="message"></div>
+
+    <div id="tab-dashboard" class="tab-panel">
+      <div class="stats">
+        <div class="stat"><div class="num" id="count-pending">0</div><div class="lbl">Pending approval</div></div>
+        <div class="stat"><div class="num" id="count-approved">0</div><div class="lbl">Approved</div></div>
+        <div class="stat"><div class="num" id="count-rejected">0</div><div class="lbl">Rejected</div></div>
+      </div>
+      <div class="card">
+        <h2>Applications</h2>
+        <table>
+          <thead>
+            <tr>
+  <th>Application</th><th>Applicant</th><th>Status</th>
+  <th>System recommendation</th><th style="min-width:280px;">Decision summary</th>
+  <th>Reasons</th><th>Action</th>
+</tr>
+
+          </thead>
+          <tbody id="applications-body"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="tab-new" class="tab-panel" style="display:none;">
+      <div class="card">
+        <h2>New Loan Application</h2>
+        <form id="loan-form">
+          <label>Gender
+            <select name="Gender"><option>Male</option><option>Female</option></select>
+          </label>
+          <label>Married
+            <select name="Married"><option>Yes</option><option>No</option></select>
+          </label>
+          <label>Dependents
+            <select name="Dependents"><option>0</option><option>1</option><option>2</option><option>3+</option></select>
+          </label>
+          <label>Education
+            <select name="Education"><option>Graduate</option><option>Not Graduate</option></select>
+          </label>
+          <label>Self Employed
+            <select name="Self_Employed"><option>No</option><option>Yes</option></select>
+          </label>
+          <label>Property Area
+            <select name="Property_Area"><option>Urban</option><option>Semiurban</option><option>Rural</option></select>
+          </label>
+          <label>Applicant Income (monthly)
+            <input type="number" name="ApplicantIncome" min="0" required>
+          </label>
+          <label>Co-applicant Income (monthly)
+            <input type="number" name="CoapplicantIncome" min="0" required>
+          </label>
+          <label>Loan Amount (in thousands)
+            <input type="number" name="LoanAmount" min="1" required>
+          </label>
+          <label>Loan Term (months)
+            <input type="number" name="Loan_Amount_Term" min="1" required>
+          </label>
+          <label>Credit History
+            <select name="Credit_History"><option value="1">1 - Good</option><option value="0">0 - Not good</option></select>
+          </label>
+          <button type="submit">Submit Application</button>
+        </form>
+      </div>
+    </div>
+
+    <div id="tab-support" class="tab-panel" style="display:none;">
+      <div class="card">
+        <h2>Support: how loan decisions work</h2>
+        <p>Every application goes through the same steps: it is submitted, checked against the policy rules below, scored by the prediction model, and then <strong>waits for an approving officer to make the final decision</strong>.</p>
+
+        <h3>Policy rules</h3>
+        <p class="muted">If an application breaks any of these, the system recommends rejection and says which rule failed.</p>
+        <div id="rules-list"></div>
+
+        <div class="support-grid">
+          <div>
+            <h3>For loan applicants</h3>
+            <ul>
+              <li>Fill in every field accurately, because the checks use exactly what you enter.</li>
+              <li>A good credit history is required. Without it the application is recommended for rejection.</li>
+              <li>Keep the monthly repayment (EMI) comfortably below half of your combined income.</li>
+              <li>After submitting, your application shows as <strong>Pending Approval</strong> until an officer reviews it.</li>
+            </ul>
+          </div>
+          <div>
+            <h3>For approving officers</h3>
+            <ul>
+              <li>The system recommendation is advice. <strong>You make the final decision.</strong></li>
+              <li>Read the Reasons column first. It lists any policy rules that failed and the top factors behind the model's score.</li>
+              <li>If you go against the recommendation, make sure you have a clear reason for it.</li>
+              <li>Your name and the time are recorded with every decision.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script src="script.js"></script>

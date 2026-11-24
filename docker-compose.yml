@@ -5,9 +5,16 @@ services:
       dockerfile: Dockerfile
     ports:
       - "8000:8000"
+    environment:
+      - DB_PATH=/data/loans.db
+    volumes:
+      - loan_data:/data
 
   frontend:
     build:
       context: ./frontend
     ports:
       - "5500:80"
+
+volumes:
+  loan_data:

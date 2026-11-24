@@ -1,17 +1,85 @@
-import shap
-from datetime import datetime
-from fastapi import Depends, HTTPException
-from fastapi.security import OAuth2PasswordRequestForm
-from auth import create_access_token, verify_password, get_current_officer
-from database import get_connection as get_db_connection
-from fastapi import FastAPI
-from pydantic import BaseModel
+import json
+import numpy as np
 import pandas as pd
 import joblib
+import shap
+from datetime import datetime, timezone
+from fastapi import FastAPI, Depends, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import OAuth2PasswordRequestForm
+from pydantic import BaseModel, Field
 
+from auth import create_access_token, verify_password, get_current_officer
 from database import init_db, get_connection
+from rules import RULES, FRIENDLY_NAMES, check_rules
 
 app = FastAPI()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+init_db()
+
+model = joblib.load("../model/saved/loan_model.pkl")
+encoders = joblib.load("../model/saved/encoders.pkl")
+feature_columns = joblib.load("../model/saved/feature_columns.pkl")
+explainer = shap.TreeExplainer(model)
+
+
+class LoanApplication(BaseModel):
+    Gender: str
+    Married: str
+    Dependents: str
+    Education: str
+    Self_Employed: str
+    ApplicantIncome: float = Field(ge=0)
+    CoapplicantIncome: float = Field(ge=0)
+    LoanAmount: float = Field(gt=0)
+    Loan_Amount_Term: float = Field(gt=0)
+    Credit_History: float = Field(ge=0, le=1)
+    Property_Area: str
+
+
+class ReviewDecision(BaseModel):
+    officer_decision: str
+
+
+def approval_contributions(data):
+    # SHAP output shape differs between library versions, so handle each one
+    values = explainer.shap_values(data)
+    if isinstance(values, list):
+        return np.array(values[1][0])
+    values = np.array(values)
+    if values.ndim == 3:
+        return values[0, :, 1]
+    return values[0]
+
+def build_summary(recommendation, rule_failures, confidence, ranked):
+    score = f"{confidence * 100:.0f}%"
+    helped = [FRIENDLY_NAMES.get(n, n) for n, v in ranked if v > 0]
+    hurt = [FRIENDLY_NAMES.get(n, n) for n, v in ranked if v <= 0]
+
+    if rule_failures:
+        line1 = "Recommended for rejection because policy rules failed: " + " ".join(rule_failures)
+        line2 = f"The model's approval score was {score}, but policy rules take priority over the model."
+    else:
+        if recommendation == "Approve":
+            line1 = f"Recommended for approval: all policy rules passed and the model's approval score was {score}."
+        else:
+            line1 = f"Recommended for rejection: policy rules passed, but the model's approval score was only {score}, below the 50% needed."
+        parts = []
+        if helped:
+            parts.append("helped: " + ", ".join(helped))
+        if hurt:
+            parts.append("held it back: " + ", ".join(hurt))
+        line2 = "Biggest model factors, " + "; ".join(parts) + "."
+
+    line3 = "The final decision rests with the approving officer."
+    return "\n".join([line1, line2, line3])
 
 @app.post("/login")
 def login(form_data: OAuth2PasswordRequestForm = Depends()):
@@ -26,89 +94,53 @@ def login(form_data: OAuth2PasswordRequestForm = Depends()):
 
     token = create_access_token(officer["username"])
     return {"access_token": token, "token_type": "bearer"}
-from fastapi.middleware.cors import CORSMiddleware
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-init_db()
 
-model = joblib.load("../model/saved/loan_model.pkl")
-encoders = joblib.load("../model/saved/encoders.pkl")
-feature_columns = joblib.load("../model/saved/feature_columns.pkl")
-explainer = shap.TreeExplainer(model)
+@app.get("/rules")
+def get_rules():
+    return RULES
 
-class LoanApplication(BaseModel):
-    Gender: str
-    Married: str
-    Dependents: str
-    Education: str
-    Self_Employed: str
-    ApplicantIncome: float
-    CoapplicantIncome: float
-    LoanAmount: float
-    Loan_Amount_Term: float
-    Credit_History: float
-    Property_Area: str
+@app.post("/applications")
+def submit_application(application: LoanApplication, officer: str = Depends(get_current_officer)):
+    raw = application.model_dump()
+    rule_failures = check_rules(raw)
 
-class ReviewDecision(BaseModel):
-    officer_decision: str
-
-@app.patch("/applications/{application_id}/review")
-def review_application(
-    application_id: int,
-    review: ReviewDecision,
-    officer: str = Depends(get_current_officer),
-):
-    conn = get_connection()
-    conn.execute(
-        """
-        UPDATE applications
-        SET officer_decision = ?, reviewed_by = ?, reviewed_at = ?
-        WHERE id = ?
-        """,
-        (review.officer_decision, officer, datetime.utcnow().isoformat(), application_id),
-    )
-    conn.commit()
-    conn.close()
-    return {"status": "updated"}
-@app.post("/predict")
-def predict(application: LoanApplication, officer: str = Depends(get_current_officer)):
-    data = pd.DataFrame([application.dict()])
-
+    data = pd.DataFrame([raw])
     for col, encoder in encoders.items():
         if col in data.columns:
             data[col] = encoder.transform(data[col])
-
     data = data[feature_columns]
 
-    prediction = model.predict(data)[0]
+    prediction = int(model.predict(data)[0])
     confidence = round(float(model.predict_proba(data)[0][1]), 4)
-    decision = "Approved" if prediction == 1 else "Not Approved"
+    model_decision = "Approved" if prediction == 1 else "Not Approved"
 
-    shap_values = explainer.shap_values(data)
-    contrib = shap_values[1][0] if isinstance(shap_values, list) else shap_values[0]
-
-    factor_scores = dict(zip(feature_columns, contrib))
-    top_factors = sorted(factor_scores.items(), key=lambda x: abs(x[1]), reverse=True)[:3]
-
-    reasons = [
-        {"feature": f, "impact": "increased" if v > 0 else "decreased", "amount": round(float(v), 3)}
-        for f, v in top_factors
+    contributions = approval_contributions(data)
+    ranked = sorted(
+        zip(feature_columns, contributions), key=lambda pair: abs(pair[1]), reverse=True
+    )[:3]
+    model_factors = [
+        f"{FRIENDLY_NAMES.get(name, name)} pushed towards {'approval' if value > 0 else 'rejection'}"
+        for name, value in ranked
     ]
 
+    if rule_failures:
+        recommendation = "Reject"
+    else:
+        recommendation = "Approve" if prediction == 1 else "Reject"
+
+    summary = build_summary(recommendation, rule_failures, confidence, ranked)
+    reasons = {"rule_failures": rule_failures, "model_factors": model_factors}
+
     conn = get_connection()
-    conn.execute(
+    cursor = conn.execute(
         """
         INSERT INTO applications (
             gender, married, dependents, education, self_employed,
             applicant_income, coapplicant_income, loan_amount,
             loan_amount_term, credit_history, property_area,
-            decision, confidence
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            decision, confidence, status, recommendation, reasons, summary, submitted_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             application.Gender, application.Married, application.Dependents,
@@ -116,13 +148,15 @@ def predict(application: LoanApplication, officer: str = Depends(get_current_off
             application.ApplicantIncome, application.CoapplicantIncome,
             application.LoanAmount, application.Loan_Amount_Term,
             application.Credit_History, application.Property_Area,
-            decision, confidence,
+            model_decision, confidence, "Pending Approval", recommendation,
+            json.dumps(reasons), summary, officer,
         ),
     )
     conn.commit()
+    new_id = cursor.lastrowid
     conn.close()
 
-    return {"decision": decision, "confidence": confidence, "top_factors": reasons}
+    return {"id": new_id, "status": "Pending Approval", "recommendation": recommendation}
 
 
 @app.get("/applications")
@@ -130,4 +164,36 @@ def list_applications(officer: str = Depends(get_current_officer)):
     conn = get_connection()
     rows = conn.execute("SELECT * FROM applications ORDER BY id DESC").fetchall()
     conn.close()
-    return [dict(row) for row in rows]
+
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["reasons"] = json.loads(item["reasons"]) if item.get("reasons") else None
+        result.append(item)
+    return result
+
+
+@app.patch("/applications/{application_id}/review")
+def review_application(
+    application_id: int,
+    review: ReviewDecision,
+    officer: str = Depends(get_current_officer),
+):
+    if review.officer_decision not in ("Approved", "Rejected"):
+        raise HTTPException(status_code=400, detail="Decision must be Approved or Rejected")
+
+    conn = get_connection()
+    conn.execute(
+        """
+        UPDATE applications
+        SET status = ?, officer_decision = ?, reviewed_by = ?, reviewed_at = ?
+        WHERE id = ?
+        """,
+        (
+            review.officer_decision, review.officer_decision, officer,
+            datetime.now(timezone.utc).isoformat(timespec="seconds"), application_id,
+        ),
+    )
+    conn.commit()
+    conn.close()
+    return {"status": "updated"}

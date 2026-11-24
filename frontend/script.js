@@ -1,74 +1,101 @@
 const API_URL = "http://127.0.0.1:8000";
 
-const loginSection = document.getElementById("login-section");
-const dashboardSection = document.getElementById("dashboard-section");
-const loginForm = document.getElementById("login-form");
-const logoutBtn = document.getElementById("logout-btn");
-const form = document.getElementById("loan-form");
-const tableBody = document.getElementById("applications-body");
+const $ = (id) => document.getElementById(id);
+const loginSection = $("login-section");
+const appSection = $("app-section");
+const loginForm = $("login-form");
+const loanForm = $("loan-form");
+const tableBody = $("applications-body");
+const messageBox = $("message");
 
 function getToken() {
   return localStorage.getItem("token");
 }
 
-function showDashboard() {
+function esc(text) {
+  const div = document.createElement("div");
+  div.textContent = text == null ? "" : String(text);
+  return div.innerHTML;
+}
+
+function renderSummary(summary) {
+  if (!summary) return '<span class="muted">Not recorded (older application)</span>';
+  return summary
+    .split("\n")
+    .map((line) => `<div style="margin-bottom:4px;">${esc(line)}</div>`)
+    .join("");
+}
+
+function showMessage(text) {
+  messageBox.textContent = text;
+  messageBox.style.display = "block";
+  setTimeout(() => (messageBox.style.display = "none"), 6000);
+}
+
+function showApp() {
   loginSection.style.display = "none";
-  dashboardSection.style.display = "block";
-  loadApplications();
+  appSection.style.display = "block";
+  switchTab("dashboard");
 }
 
 function showLogin() {
+  appSection.style.display = "none";
   loginSection.style.display = "block";
-  dashboardSection.style.display = "none";
 }
 
-if (getToken()) showDashboard();
+function switchTab(name) {
+  document.querySelectorAll(".tab-panel").forEach((panel) => {
+    panel.style.display = panel.id === `tab-${name}` ? "block" : "none";
+  });
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.tab === name);
+  });
+  if (name === "dashboard") loadApplications();
+  if (name === "support") loadRules();
+}
+
+document.querySelectorAll(".tab-btn").forEach((btn) => {
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+});
+
+if (getToken()) showApp();
 
 loginForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
-    const formData = new FormData(loginForm);
     const response = await fetch(`${API_URL}/login`, {
       method: "POST",
-      body: new URLSearchParams(formData),
+      body: new URLSearchParams(new FormData(loginForm)),
     });
-
     if (!response.ok) {
       alert(`Login failed (status ${response.status}). Check your username and password.`);
       return;
     }
-
     const data = await response.json();
-    if (!data.access_token) {
-      alert("Server answered but sent no token: " + JSON.stringify(data));
-      return;
-    }
-
     localStorage.setItem("token", data.access_token);
     loginForm.reset();
-    showDashboard();
+    showApp();
   } catch (error) {
     alert("Login step crashed: " + error.message);
   }
 });
 
-logoutBtn.addEventListener("click", () => {
+$("logout-btn").addEventListener("click", () => {
   localStorage.removeItem("token");
   showLogin();
 });
 
-form.addEventListener("submit", async (event) => {
+loanForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
-    const formData = new FormData(form);
-    const payload = Object.fromEntries(formData.entries());
+    const payload = Object.fromEntries(new FormData(loanForm).entries());
     payload.ApplicantIncome = Number(payload.ApplicantIncome);
     payload.CoapplicantIncome = Number(payload.CoapplicantIncome);
     payload.LoanAmount = Number(payload.LoanAmount);
     payload.Loan_Amount_Term = Number(payload.Loan_Amount_Term);
     payload.Credit_History = Number(payload.Credit_History);
 
-    const response = await fetch(`${API_URL}/predict`, {
+    const response = await fetch(`${API_URL}/applications`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -77,34 +104,46 @@ form.addEventListener("submit", async (event) => {
       body: JSON.stringify(payload),
     });
 
+    if (response.status === 401) {
+      showLogin();
+      return;
+    }
     if (!response.ok) {
       alert(`Submitting failed (status ${response.status}).`);
       return;
     }
 
     const result = await response.json();
-    if (result.top_factors) {
-      const factorsText = result.top_factors
-        .map((f) => `• ${f.feature} ${f.impact} the approval odds`)
-        .join("\n");
-      alert(`Decision: ${result.decision} (${(result.confidence * 100).toFixed(1)}%)\n\nTop factors:\n${factorsText}`);
-    } else {
-      alert(`Decision: ${result.decision} (${(result.confidence * 100).toFixed(1)}%)`);
-    }
-
-    form.reset();
-    loadApplications();
+    loanForm.reset();
+    switchTab("dashboard");
+    showMessage(`Application #${result.id} submitted. Status: ${result.status}.`);
   } catch (error) {
     alert("Submit step crashed: " + error.message);
   }
 });
+
+function renderReasons(reasons) {
+  if (!reasons) return '<span class="muted">Not recorded (older application)</span>';
+
+  let html = "";
+  if (reasons.rule_failures.length) {
+    html += "<strong>Policy rules failed:</strong><ul>";
+    html += reasons.rule_failures.map((r) => `<li>${esc(r)}</li>`).join("");
+    html += "</ul>";
+  } else {
+    html += "<strong>All policy rules passed.</strong>";
+  }
+  html += '<div class="muted" style="margin-top:6px;">Model\'s top factors:</div><ul>';
+  html += reasons.model_factors.map((f) => `<li>${esc(f)}</li>`).join("");
+  html += "</ul>";
+  return html;
+}
 
 async function loadApplications() {
   try {
     const response = await fetch(`${API_URL}/applications`, {
       headers: { "Authorization": `Bearer ${getToken()}` },
     });
-
     if (response.status === 401) {
       showLogin();
       return;
@@ -115,47 +154,86 @@ async function loadApplications() {
     }
 
     const applications = await response.json();
+    let pending = 0, approved = 0, rejected = 0;
     tableBody.innerHTML = "";
 
     applications.forEach((app) => {
-      const row = document.createElement("tr");
-      const decisionClass = app.decision === "Approved" ? "approved" : "rejected";
-      const officerDecision = app.officer_decision || "Pending review";
+      const status = app.status || "Pending Approval";
+      if (status === "Approved") approved++;
+      else if (status === "Rejected") rejected++;
+      else pending++;
 
+      const badgeClass = status === "Approved" ? "approved" : status === "Rejected" ? "rejected" : "pending";
+
+      let recommendation;
+      if (app.recommendation) {
+        recommendation = app.recommendation === "Approve" ? "Recommends approval" : "Recommends rejection";
+      } else {
+        recommendation = `Model said: ${app.decision}`;
+      }
+
+      const action = status === "Pending Approval"
+        ? `<button class="approve" data-id="${app.id}" data-decision="Approved">Approve</button>
+           <button class="reject" data-id="${app.id}" data-decision="Rejected">Reject</button>`
+        : `<span class="muted">${esc(status)} by ${esc(app.reviewed_by || "officer")}</span>`;
+
+      const row = document.createElement("tr");
       row.innerHTML = `
-        <td>${app.id}</td>
-        <td>${app.applicant_income}</td>
-        <td>${app.loan_amount}</td>
-        <td class="${decisionClass}">${app.decision}</td>
-        <td>${(app.confidence * 100).toFixed(1)}%</td>
-        <td>${officerDecision}</td>
+        <td><strong>#${app.id}</strong><div class="muted">${esc(app.created_at)}</div></td>
         <td>
-          <button class="approve-btn" data-id="${app.id}">Approve</button>
-          <button class="reject-btn" data-id="${app.id}">Reject</button>
+          Income ${esc(app.applicant_income)}${app.coapplicant_income ? " + " + esc(app.coapplicant_income) : ""}
+          <div class="muted">Loan ${esc(app.loan_amount)} over ${esc(app.loan_amount_term)} months</div>
         </td>
+        <td><span class="badge ${badgeClass}">${esc(status)}</span></td>
+        <td>${esc(recommendation)}<div class="muted">Model approval odds: ${(app.confidence * 100).toFixed(1)}%</div></td>
+	<td>${renderSummary(app.summary)}</td>
+        <td>${renderReasons(app.reasons)}</td>
+        <td>${action}</td>
       `;
       tableBody.appendChild(row);
     });
 
-    document.querySelectorAll(".approve-btn").forEach((btn) => {
-      btn.addEventListener("click", () => reviewApplication(btn.dataset.id, "Approved"));
-    });
-    document.querySelectorAll(".reject-btn").forEach((btn) => {
-      btn.addEventListener("click", () => reviewApplication(btn.dataset.id, "Rejected"));
-    });
+    $("count-pending").textContent = pending;
+    $("count-approved").textContent = approved;
+    $("count-rejected").textContent = rejected;
   } catch (error) {
     alert("Loading the table crashed: " + error.message);
   }
 }
 
+tableBody.addEventListener("click", (event) => {
+  const btn = event.target.closest("button[data-id]");
+  if (btn) reviewApplication(btn.dataset.id, btn.dataset.decision);
+});
+
 async function reviewApplication(id, decision) {
-  await fetch(`${API_URL}/applications/${id}/review`, {
-    method: "PATCH",
-    headers: {
-      "Content-Type": "application/json",
-      "Authorization": `Bearer ${getToken()}`,
-    },
-    body: JSON.stringify({ officer_decision: decision }),
-  });
-  loadApplications();
+  try {
+    const response = await fetch(`${API_URL}/applications/${id}/review`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${getToken()}`,
+      },
+      body: JSON.stringify({ officer_decision: decision }),
+    });
+    if (!response.ok) {
+      alert(`Could not save the decision (status ${response.status}).`);
+      return;
+    }
+    loadApplications();
+  } catch (error) {
+    alert("Review step crashed: " + error.message);
+  }
+}
+
+async function loadRules() {
+  try {
+    const response = await fetch(`${API_URL}/rules`);
+    const rules = await response.json();
+    $("rules-list").innerHTML = rules
+      .map((r) => `<div class="rule"><strong>${esc(r.id)} · ${esc(r.title)}</strong><br>${esc(r.text)}</div>`)
+      .join("");
+  } catch (error) {
+    $("rules-list").textContent = "Could not load the rules right now.";
+  }
 }
