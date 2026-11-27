@@ -1,25 +1,30 @@
 import json
+import os
+import time
+from collections import defaultdict, deque
 import numpy as np
 import pandas as pd
 import joblib
 import shap
 from datetime import datetime, timezone
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, Field
 
 from auth import create_access_token, verify_password, get_current_officer
-from database import init_db, get_connection
+from database import init_db, get_connection, log_audit
 from rules import RULES, FRIENDLY_NAMES, check_rules
 
 app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    # Only the frontend may call the API from a browser. Comma-separated list.
+    allow_origins=[o.strip() for o in os.environ.get(
+        "ALLOWED_ORIGINS", "http://localhost:5500,http://127.0.0.1:5500").split(",")],
+    allow_methods=["GET", "POST", "PATCH"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 init_db()
@@ -46,6 +51,22 @@ class LoanApplication(BaseModel):
 
 class ReviewDecision(BaseModel):
     officer_decision: str
+    reason: str | None = Field(default=None, max_length=500)
+
+
+# --- Login rate limiting (in-memory sliding window) ---
+# Good enough for one process. With several workers/servers you'd use Redis instead.
+MAX_LOGIN_ATTEMPTS = 5
+LOGIN_WINDOW_SECONDS = 300
+_failed_logins: dict[str, deque] = defaultdict(deque)
+
+
+def _too_many_attempts(key: str) -> bool:
+    now = time.monotonic()
+    attempts = _failed_logins[key]
+    while attempts and now - attempts[0] > LOGIN_WINDOW_SECONDS:
+        attempts.popleft()
+    return len(attempts) >= MAX_LOGIN_ATTEMPTS
 
 
 def approval_contributions(data):
@@ -82,16 +103,28 @@ def build_summary(recommendation, rule_failures, confidence, ranked):
     return "\n".join([line1, line2, line3])
 
 @app.post("/login")
-def login(form_data: OAuth2PasswordRequestForm = Depends()):
+def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends()):
+    key = f"{request.client.host}:{form_data.username}"
+    if _too_many_attempts(key):
+        raise HTTPException(status_code=429, detail="Too many failed logins. Try again in a few minutes.")
+
     conn = get_connection()
     officer = conn.execute(
         "SELECT * FROM officers WHERE username = ?", (form_data.username,)
     ).fetchone()
-    conn.close()
 
     if not officer or not verify_password(form_data.password, officer["hashed_password"]):
+        _failed_logins[key].append(time.monotonic())
+        log_audit(conn, form_data.username, "login_failed", details={"ip": request.client.host})
+        conn.commit()
+        conn.close()
+        # Same message for "no such user" and "wrong password": don't leak which usernames exist.
         raise HTTPException(status_code=401, detail="Incorrect username or password")
 
+    _failed_logins.pop(key, None)
+    log_audit(conn, officer["username"], "login_success", details={"ip": request.client.host})
+    conn.commit()
+    conn.close()
     token = create_access_token(officer["username"])
     return {"access_token": token, "token_type": "bearer"}
 
@@ -152,8 +185,10 @@ def submit_application(application: LoanApplication, officer: str = Depends(get_
             json.dumps(reasons), summary, officer,
         ),
     )
-    conn.commit()
     new_id = cursor.lastrowid
+    log_audit(conn, officer, "application_submitted", new_id,
+              {"recommendation": recommendation, "confidence": confidence})
+    conn.commit()
     conn.close()
 
     return {"id": new_id, "status": "Pending Approval", "recommendation": recommendation}
@@ -183,17 +218,52 @@ def review_application(
         raise HTTPException(status_code=400, detail="Decision must be Approved or Rejected")
 
     conn = get_connection()
+    row = conn.execute(
+        "SELECT recommendation, decision, status FROM applications WHERE id = ?", (application_id,)
+    ).fetchone()
+    if row is None:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Application not found")
+    if row["status"] != "Pending Approval":
+        conn.close()
+        raise HTTPException(status_code=409, detail="Application has already been reviewed")
+
+    # An override = officer disagrees with the system's recommendation. That needs a written reason.
+    # Older rows have no recommendation, so fall back to the raw model decision.
+    rec = row["recommendation"] or ("Approve" if row["decision"] == "Approved" else "Reject")
+    recommended = "Approved" if rec == "Approve" else "Rejected"
+    is_override = review.officer_decision != recommended
+    reason = (review.reason or "").strip()
+    if is_override and len(reason) < 10:
+        conn.close()
+        raise HTTPException(
+            status_code=422,
+            detail="Overriding the recommendation requires a reason (at least 10 characters).",
+        )
+
     conn.execute(
         """
         UPDATE applications
-        SET status = ?, officer_decision = ?, reviewed_by = ?, reviewed_at = ?
+        SET status = ?, officer_decision = ?, reviewed_by = ?, reviewed_at = ?, override_reason = ?
         WHERE id = ?
         """,
         (
             review.officer_decision, review.officer_decision, officer,
-            datetime.now(timezone.utc).isoformat(timespec="seconds"), application_id,
+            datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            reason or None, application_id,
         ),
     )
+    log_audit(conn, officer, "override" if is_override else "review", application_id,
+              {"decision": review.officer_decision, "recommended": recommended, "reason": reason or None})
     conn.commit()
     conn.close()
     return {"status": "updated"}
+
+
+@app.get("/audit-log")
+def get_audit_log(limit: int = 100, officer: str = Depends(get_current_officer)):
+    limit = max(1, min(limit, 500))
+    conn = get_connection()
+    rows = conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]

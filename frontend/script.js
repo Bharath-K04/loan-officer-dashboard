@@ -68,7 +68,8 @@ loginForm.addEventListener("submit", async (event) => {
       body: new URLSearchParams(new FormData(loginForm)),
     });
     if (!response.ok) {
-      alert(`Login failed (status ${response.status}). Check your username and password.`);
+      const err = await response.json().catch(() => ({}));
+      alert(`Login failed: ${err.detail || "status " + response.status}`);
       return;
     }
     const data = await response.json();
@@ -173,8 +174,8 @@ async function loadApplications() {
       }
 
       const action = status === "Pending Approval"
-        ? `<button class="approve" data-id="${app.id}" data-decision="Approved">Approve</button>
-           <button class="reject" data-id="${app.id}" data-decision="Rejected">Reject</button>`
+        ? `<button class="approve" data-id="${app.id}" data-rec="${esc(app.recommendation || (app.decision === "Approved" ? "Approve" : "Reject"))}" data-decision="Approved">Approve</button>
+           <button class="reject" data-id="${app.id}" data-rec="${esc(app.recommendation || (app.decision === "Approved" ? "Approve" : "Reject"))}" data-decision="Rejected">Reject</button>`
         : `<span class="muted">${esc(status)} by ${esc(app.reviewed_by || "officer")}</span>`;
 
       const row = document.createElement("tr");
@@ -203,10 +204,17 @@ async function loadApplications() {
 
 tableBody.addEventListener("click", (event) => {
   const btn = event.target.closest("button[data-id]");
-  if (btn) reviewApplication(btn.dataset.id, btn.dataset.decision);
+  if (btn) reviewApplication(btn.dataset.id, btn.dataset.decision, btn.dataset.rec);
 });
 
-async function reviewApplication(id, decision) {
+async function reviewApplication(id, decision, recommendation) {
+  // Disagreeing with the system's recommendation is an override and needs a written reason.
+  const recommended = recommendation === "Approve" ? "Approved" : "Rejected";
+  let reason = null;
+  if (decision !== recommended) {
+    reason = prompt(`You are overriding the recommendation (${recommended}). Please give a reason (min 10 characters):`);
+    if (reason === null) return; // officer cancelled
+  }
   try {
     const response = await fetch(`${API_URL}/applications/${id}/review`, {
       method: "PATCH",
@@ -214,10 +222,12 @@ async function reviewApplication(id, decision) {
         "Content-Type": "application/json",
         "Authorization": `Bearer ${getToken()}`,
       },
-      body: JSON.stringify({ officer_decision: decision }),
+      body: JSON.stringify({ officer_decision: decision, reason }),
     });
+    if (response.status === 401) { localStorage.removeItem("token"); showLogin(); alert("Session expired. Please log in again."); return; }
     if (!response.ok) {
-      alert(`Could not save the decision (status ${response.status}).`);
+      const err = await response.json().catch(() => ({}));
+      alert(`Could not save the decision: ${err.detail || "status " + response.status}`);
       return;
     }
     loadApplications();

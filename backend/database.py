@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 
@@ -39,6 +40,17 @@ def init_db():
         )
     """)
 
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            at TEXT DEFAULT CURRENT_TIMESTAMP,
+            actor TEXT,
+            action TEXT NOT NULL,
+            application_id INTEGER,
+            details TEXT
+        )
+    """)
+
     existing = [r["name"] for r in conn.execute("PRAGMA table_info(applications)").fetchall()]
     new_columns = {
         "officer_decision": "TEXT",
@@ -49,6 +61,7 @@ def init_db():
         "reasons": "TEXT",
         "summary": "TEXT",
         "submitted_by": "TEXT",
+        "override_reason": "TEXT",
     }
     for name, ddl in new_columns.items():
         if name not in existing:
@@ -61,3 +74,11 @@ def init_db():
 
     conn.commit()
     conn.close()
+
+
+def log_audit(conn, actor, action, application_id=None, details=None):
+    """Append-only record of who did what. Caller commits with its own transaction."""
+    conn.execute(
+        "INSERT INTO audit_log (actor, action, application_id, details) VALUES (?, ?, ?, ?)",
+        (actor, action, application_id, json.dumps(details) if details else None),
+    )
