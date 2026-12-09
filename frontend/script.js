@@ -7,6 +7,13 @@ const loginForm = $("login-form");
 const loanForm = $("loan-form");
 const tableBody = $("applications-body");
 const messageBox = $("message");
+const filterForm = $("filter-form");
+const detailDialog = $("detail-dialog");
+
+const PAGE_SIZE = 25;
+let pageOffset = 0;
+let activeFilters = new URLSearchParams(); // what the table and the export currently use
+let latestLoad = 0;
 
 function getToken() {
   return localStorage.getItem("token");
@@ -39,6 +46,7 @@ function showApp() {
 }
 
 function showLogin() {
+  if (detailDialog.open) detailDialog.close();
   appSection.style.display = "none";
   loginSection.style.display = "block";
 }
@@ -140,9 +148,75 @@ function renderReasons(reasons) {
   return html;
 }
 
-async function loadApplications() {
+function readFilters() {
+  const params = new URLSearchParams();
+  for (const [key, raw] of new FormData(filterForm)) {
+    const value = raw.trim();
+    if (!value) continue;
+    // Officers type percentages; the API expects 0 to 1.
+    params.set(key, key.endsWith("_score") ? Number(value) / 100 : value);
+  }
+  return params;
+}
+
+function applyFilters(filters) {
+  activeFilters = filters;
+  pageOffset = 0;
+  loadApplications();
+}
+
+filterForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  applyFilters(readFilters());
+});
+
+$("clear-filters").addEventListener("click", () => {
+  filterForm.reset();
+  applyFilters(new URLSearchParams());
+});
+
+$("prev-page").addEventListener("click", () => {
+  pageOffset = Math.max(0, pageOffset - PAGE_SIZE);
+  loadApplications();
+});
+
+$("next-page").addEventListener("click", () => {
+  pageOffset += PAGE_SIZE;
+  loadApplications();
+});
+
+$("export-btn").addEventListener("click", async () => {
   try {
-    const response = await fetch(`${API_URL}/applications`, {
+    // A plain link can't send the Authorization header, so fetch the file and save it from memory.
+    const response = await fetch(`${API_URL}/applications/export.csv?${activeFilters}`, {
+      headers: { "Authorization": `Bearer ${getToken()}` },
+    });
+    if (response.status === 401) {
+      showLogin();
+      return;
+    }
+    if (!response.ok) {
+      alert(`Export failed (status ${response.status}).`);
+      return;
+    }
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "applications.csv";
+    link.click();
+    URL.revokeObjectURL(url);
+  } catch (error) {
+    alert("Export step crashed: " + error.message);
+  }
+});
+
+async function loadApplications() {
+  const loadId = ++latestLoad;
+  try {
+    const params = new URLSearchParams(activeFilters);
+    params.set("limit", PAGE_SIZE);
+    params.set("offset", pageOffset);
+    const response = await fetch(`${API_URL}/applications?${params}`, {
       headers: { "Authorization": `Bearer ${getToken()}` },
     });
     if (response.status === 401) {
@@ -154,15 +228,23 @@ async function loadApplications() {
       return;
     }
 
-    const applications = await response.json();
-    let pending = 0, approved = 0, rejected = 0;
+    const page = await response.json();
+    if (loadId !== latestLoad) return; // a newer request replaced this one
+
+    // Reviewing the last row of the last page can leave us past the end.
+    if (!page.items.length && page.total > 0 && pageOffset > 0) {
+      pageOffset = Math.floor((page.total - 1) / PAGE_SIZE) * PAGE_SIZE;
+      return loadApplications();
+    }
+
+    const applications = page.items;
     tableBody.innerHTML = "";
+    if (!applications.length) {
+      tableBody.innerHTML = '<tr><td colspan="7" class="muted">No applications found.</td></tr>';
+    }
 
     applications.forEach((app) => {
       const status = app.status || "Pending Approval";
-      if (status === "Approved") approved++;
-      else if (status === "Rejected") rejected++;
-      else pending++;
 
       const badgeClass = status === "Approved" ? "approved" : status === "Rejected" ? "rejected" : "pending";
 
@@ -180,8 +262,10 @@ async function loadApplications() {
 
       const row = document.createElement("tr");
       row.innerHTML = `
-        <td><strong>#${app.id}</strong><div class="muted">${esc(app.created_at)}</div></td>
+        <td><strong>#${app.id}</strong><div class="muted">${esc(app.created_at)}</div>
+          <button class="secondary link" data-view="${app.id}">Details</button></td>
         <td>
+          <strong>${esc(app.applicant_name || "Name not recorded")}</strong><br>
           Income ${esc(app.applicant_income)}${app.coapplicant_income ? " + " + esc(app.coapplicant_income) : ""}
           <div class="muted">Loan ${esc(app.loan_amount)} over ${esc(app.loan_amount_term)} months</div>
         </td>
@@ -194,18 +278,93 @@ async function loadApplications() {
       tableBody.appendChild(row);
     });
 
-    $("count-pending").textContent = pending;
-    $("count-approved").textContent = approved;
-    $("count-rejected").textContent = rejected;
+    $("count-pending").textContent = page.counts["Pending Approval"];
+    $("count-approved").textContent = page.counts["Approved"];
+    $("count-rejected").textContent = page.counts["Rejected"];
+
+    $("page-info").textContent = page.total
+      ? `Showing ${pageOffset + 1}–${pageOffset + applications.length} of ${page.total}`
+      : "0 results";
+    $("prev-page").disabled = pageOffset === 0;
+    $("next-page").disabled = pageOffset + applications.length >= page.total;
   } catch (error) {
     alert("Loading the table crashed: " + error.message);
   }
 }
 
 tableBody.addEventListener("click", (event) => {
+  const view = event.target.closest("button[data-view]");
+  if (view) return showDetail(view.dataset.view);
   const btn = event.target.closest("button[data-id]");
   if (btn) reviewApplication(btn.dataset.id, btn.dataset.decision, btn.dataset.rec);
 });
+
+function renderRuleResults(reasons) {
+  if (!reasons || !reasons.rule_results) return renderReasons(reasons); // older applications
+  return reasons.rule_results.map((r) => {
+    const [label, badge] = r.passed === true ? ["Passed", "approved"]
+      : r.passed === false ? ["Failed", "rejected"] : ["Not checked", "pending"];
+    return `<div class="rule"><span class="badge ${badge}">${label}</span>
+      <strong>${esc(r.id)} · ${esc(r.title)}</strong><br>${esc(r.detail)}</div>`;
+  }).join("");
+}
+
+function renderContributions(reasons) {
+  if (!reasons || !reasons.contributions) {
+    return '<p class="muted">Per-factor SHAP values were not recorded for this older application.</p>';
+  }
+  const largest = Math.max(...reasons.contributions.map((c) => Math.abs(c.value))) || 1;
+  const rows = reasons.contributions.map((c) => `
+    <div class="shap-row">
+      <span>${esc(c.label)}</span>
+      <div class="shap-track"><div class="shap-bar ${c.value > 0 ? "up" : "down"}"
+        style="width:${(Math.abs(c.value) / largest) * 100}%"></div></div>
+      <span>${c.value > 0 ? "+" : ""}${Number(c.value).toFixed(3)}</span>
+    </div>`).join("");
+  return '<p class="muted">SHAP values: positive (green) pushed towards approval, negative (red) towards rejection. Longer bars mattered more.</p>' + rows;
+}
+
+async function showDetail(id) {
+  try {
+    const response = await fetch(`${API_URL}/applications/${id}`, {
+      headers: { "Authorization": `Bearer ${getToken()}` },
+    });
+    if (response.status === 401) {
+      showLogin();
+      return;
+    }
+    if (!response.ok) {
+      alert(`Loading the application failed (status ${response.status}).`);
+      return;
+    }
+    const app = await response.json();
+    const facts = [
+      ["Status", app.status || "Pending Approval"],
+      ["Submitted", `${app.created_at} UTC by ${app.submitted_by || "unknown"}`],
+      ["Gender", app.gender], ["Married", app.married],
+      ["Dependents", app.dependents], ["Education", app.education],
+      ["Self employed", app.self_employed], ["Property area", app.property_area],
+      ["Applicant income", app.applicant_income], ["Co-applicant income", app.coapplicant_income],
+      ["Loan amount (thousands)", app.loan_amount], ["Loan term (months)", app.loan_amount_term],
+      ["Credit history", app.credit_history === 1 ? "Good" : "Not good"],
+      ["Model approval odds", `${(app.confidence * 100).toFixed(1)}%`],
+    ];
+    if (app.reviewed_by) facts.push(["Reviewed", `${app.reviewed_at || ""} by ${app.reviewed_by}`]);
+    if (app.override_reason) facts.push(["Review reason", app.override_reason]);
+
+    $("detail-body").innerHTML = `
+      <h2>#${esc(app.id)} · ${esc(app.applicant_name || "Name not recorded")}</h2>
+      <div class="facts">${facts.map(([k, v]) => `<div><span class="muted">${esc(k)}</span><br>${esc(v)}</div>`).join("")}</div>
+      <h3>Decision summary</h3>${renderSummary(app.summary)}
+      <h3>Policy rules</h3>${renderRuleResults(app.reasons)}
+      <h3>Model explanation</h3>${renderContributions(app.reasons)}
+    `;
+    detailDialog.showModal();
+    detailDialog.scrollTop = 0; // focusing the Close button would otherwise open it at the bottom
+  } catch (error) {
+    alert("Opening the details crashed: " + error.message);
+  }
+}
 
 async function reviewApplication(id, decision, recommendation) {
   // Disagreeing with the system's recommendation is an override and needs a written reason.

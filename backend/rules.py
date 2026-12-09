@@ -26,24 +26,40 @@ FRIENDLY_NAMES = {
 }
 
 
-def check_rules(app):
-    failures = []
+def evaluate_rules(app):
+    """One result per policy rule. passed is True, False, or None when the rule could not be checked."""
     total_income = app["ApplicantIncome"] + app["CoapplicantIncome"]
     term = app["Loan_Amount_Term"]
+    term_ok = 12 <= term <= 480
+    outcomes = {}
 
-    if app["Credit_History"] != 1:
-        failures.append("Credit history is not good (R1).")
+    if app["Credit_History"] == 1:
+        outcomes["R1"] = (True, "Credit history is good.")
+    else:
+        outcomes["R1"] = (False, "Credit history is not good (R1).")
 
-    if term < 12 or term > 480:
-        failures.append(f"Loan term of {term:.0f} months is outside the allowed 12 to 480 months (R4).")
+    if not term_ok:
+        outcomes["R2"] = (None, "Not checked because the loan term is invalid.")
+    elif total_income <= 0:
+        outcomes["R2"] = (None, "Not checked because there is no income.")
     else:
         emi = app["LoanAmount"] * LOAN_UNIT / term
-        if total_income > 0 and emi > 0.5 * total_income:
-            failures.append(
-                f"Monthly EMI of about {emi:,.0f} is more than 50% of total monthly income ({total_income:,.0f}) (R2)."
-            )
+        if emi > 0.5 * total_income:
+            outcomes["R2"] = (False, f"Monthly EMI of about {emi:,.0f} is more than 50% of total monthly income ({total_income:,.0f}) (R2).")
+        else:
+            outcomes["R2"] = (True, f"Monthly EMI of about {emi:,.0f} is within 50% of total monthly income ({total_income:,.0f}).")
 
-    if total_income < 1000:
-        failures.append(f"Total monthly income of {total_income:,.0f} is below the minimum of 1,000 (R3).")
+    if total_income >= 1000:
+        outcomes["R3"] = (True, f"Total monthly income of {total_income:,.0f} meets the minimum of 1,000.")
+    else:
+        outcomes["R3"] = (False, f"Total monthly income of {total_income:,.0f} is below the minimum of 1,000 (R3).")
 
-    return failures
+    if term_ok:
+        outcomes["R4"] = (True, f"Loan term of {term:.0f} months is within 12 to 480 months.")
+    else:
+        outcomes["R4"] = (False, f"Loan term of {term:.0f} months is outside the allowed 12 to 480 months (R4).")
+
+    return [
+        {"id": r["id"], "title": r["title"], "passed": outcomes[r["id"]][0], "detail": outcomes[r["id"]][1]}
+        for r in RULES
+    ]

@@ -13,6 +13,7 @@ from auth import hash_password
 from database import get_connection
 
 GOOD_APP = {
+    "Applicant_Name": "Test Applicant",
     "Gender": "Male", "Married": "Yes", "Dependents": "0", "Education": "Graduate",
     "Self_Employed": "No", "ApplicantIncome": 5000, "CoapplicantIncome": 0,
     "LoanAmount": 100, "Loan_Amount_Term": 360, "Credit_History": 1, "Property_Area": "Urban",

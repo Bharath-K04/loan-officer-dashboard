@@ -48,6 +48,22 @@
     #loan-form { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 14px; }
     #loan-form button { grid-column: span 3; padding: 11px; }
 
+    .filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; margin-bottom: 14px; }
+    .filters input[type=number] { width: 150px; }
+    .table-wrap { overflow-x: auto; }
+    .pager { display: flex; justify-content: flex-end; align-items: center; gap: 10px; margin-top: 12px; }
+    button:disabled { opacity: .5; cursor: default; }
+    button.link { margin-top: 6px; padding: 4px 10px; font-size: 12px; }
+
+    dialog { width: min(680px, 94vw); max-height: 88vh; border: 1px solid var(--border); border-radius: 10px; padding: 20px; }
+    dialog::backdrop { background: rgba(17, 24, 39, .5); }
+    .facts { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 16px; font-size: 13px; }
+    .shap-row { display: grid; grid-template-columns: 150px 1fr 70px; gap: 8px; align-items: center; font-size: 13px; margin-bottom: 5px; }
+    .shap-track { background: #f3f4f6; border-radius: 4px; height: 10px; }
+    .shap-bar { height: 10px; border-radius: 4px; }
+    .shap-bar.up { background: var(--green); }
+    .shap-bar.down { background: var(--red); }
+
     .support-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
     .rule { border-left: 4px solid var(--blue); background: #f9fafb; padding: 8px 12px; margin-bottom: 8px; border-radius: 4px; }
   </style>
@@ -86,6 +102,22 @@
       </div>
       <div class="card">
         <h2>Applications</h2>
+        <form id="filter-form" class="filters">
+          <label>Applicant name <input type="search" name="applicant" maxlength="100"></label>
+          <label>Status
+            <select name="status">
+              <option value="">All</option><option>Pending Approval</option><option>Approved</option><option>Rejected</option>
+            </select>
+          </label>
+          <label>From (UTC date) <input type="date" name="date_from"></label>
+          <label>To (UTC date) <input type="date" name="date_to"></label>
+          <label>Min approval odds % <input type="number" name="min_score" min="0" max="100" step="any"></label>
+          <label>Max approval odds % <input type="number" name="max_score" min="0" max="100" step="any"></label>
+          <button type="submit">Apply</button>
+          <button type="button" id="clear-filters" class="secondary">Clear</button>
+          <button type="button" id="export-btn" class="secondary">Export CSV</button>
+        </form>
+        <div class="table-wrap">
         <table>
           <thead>
             <tr>
@@ -97,6 +129,12 @@
           </thead>
           <tbody id="applications-body"></tbody>
         </table>
+        </div>
+        <div class="pager">
+          <span class="muted" id="page-info"></span>
+          <button type="button" id="prev-page" class="secondary">Previous</button>
+          <button type="button" id="next-page" class="secondary">Next</button>
+        </div>
       </div>
     </div>
 
@@ -104,6 +142,9 @@
       <div class="card">
         <h2>New Loan Application</h2>
         <form id="loan-form">
+          <label>Applicant Name
+            <input type="text" name="Applicant_Name" maxlength="100" required>
+          </label>
           <label>Gender
             <select name="Gender"><option>Male</option><option>Female</option></select>
           </label>
@@ -174,6 +215,11 @@
       </div>
     </div>
   </div>
+
+  <dialog id="detail-dialog">
+    <div id="detail-body"></div>
+    <form method="dialog" style="text-align:right; margin-top:14px;"><button class="secondary">Close</button></form>
+  </dialog>
 
   <script src="script.js"></script>
 </body>

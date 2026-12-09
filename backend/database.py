@@ -62,6 +62,7 @@ def init_db():
         "summary": "TEXT",
         "submitted_by": "TEXT",
         "override_reason": "TEXT",
+        "applicant_name": "TEXT",
     }
     for name, ddl in new_columns.items():
         if name not in existing:

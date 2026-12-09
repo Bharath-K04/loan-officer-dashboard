@@ -1,3 +1,5 @@
+import csv
+import io
 import json
 import os
 import time
@@ -6,15 +8,16 @@ import numpy as np
 import pandas as pd
 import joblib
 import shap
-from datetime import datetime, timezone
-from fastapi import FastAPI, Depends, HTTPException, Request
+from datetime import date, datetime, timezone
+from typing import Annotated, Literal
+from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordRequestForm
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 from auth import create_access_token, verify_password, get_current_officer
 from database import init_db, get_connection, log_audit
-from rules import RULES, FRIENDLY_NAMES, check_rules
+from rules import RULES, FRIENDLY_NAMES, evaluate_rules
 
 app = FastAPI()
 
@@ -36,6 +39,7 @@ explainer = shap.TreeExplainer(model)
 
 
 class LoanApplication(BaseModel):
+    Applicant_Name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
     Gender: str
     Married: str
     Dependents: str
@@ -136,7 +140,8 @@ def get_rules():
 @app.post("/applications")
 def submit_application(application: LoanApplication, officer: str = Depends(get_current_officer)):
     raw = application.model_dump()
-    rule_failures = check_rules(raw)
+    rule_results = evaluate_rules(raw)
+    rule_failures = [r["detail"] for r in rule_results if r["passed"] is False]
 
     data = pd.DataFrame([raw])
     for col, encoder in encoders.items():
@@ -149,9 +154,10 @@ def submit_application(application: LoanApplication, officer: str = Depends(get_
     model_decision = "Approved" if prediction == 1 else "Not Approved"
 
     contributions = approval_contributions(data)
-    ranked = sorted(
+    all_ranked = sorted(
         zip(feature_columns, contributions), key=lambda pair: abs(pair[1]), reverse=True
-    )[:3]
+    )
+    ranked = all_ranked[:3]
     model_factors = [
         f"{FRIENDLY_NAMES.get(name, name)} pushed towards {'approval' if value > 0 else 'rejection'}"
         for name, value in ranked
@@ -163,19 +169,30 @@ def submit_application(application: LoanApplication, officer: str = Depends(get_
         recommendation = "Approve" if prediction == 1 else "Reject"
 
     summary = build_summary(recommendation, rule_failures, confidence, ranked)
-    reasons = {"rule_failures": rule_failures, "model_factors": model_factors}
+    # Stored at submission time, so the detail view shows what the decision was based on
+    # even if the model or the rules change later.
+    reasons = {
+        "rule_failures": rule_failures,
+        "model_factors": model_factors,
+        "rule_results": rule_results,
+        "contributions": [
+            {"feature": name, "label": FRIENDLY_NAMES.get(name, name), "value": round(float(value), 4)}
+            for name, value in all_ranked
+        ],
+    }
 
     conn = get_connection()
     cursor = conn.execute(
         """
         INSERT INTO applications (
-            gender, married, dependents, education, self_employed,
+            applicant_name, gender, married, dependents, education, self_employed,
             applicant_income, coapplicant_income, loan_amount,
             loan_amount_term, credit_history, property_area,
             decision, confidence, status, recommendation, reasons, summary, submitted_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
+            application.Applicant_Name,
             application.Gender, application.Married, application.Dependents,
             application.Education, application.Self_Employed,
             application.ApplicantIncome, application.CoapplicantIncome,
@@ -194,18 +211,133 @@ def submit_application(application: LoanApplication, officer: str = Depends(get_
     return {"id": new_id, "status": "Pending Approval", "recommendation": recommendation}
 
 
+class ApplicationFilters(BaseModel):
+    status: Literal["Pending Approval", "Approved", "Rejected"] | None = None
+    applicant: str | None = Field(default=None, max_length=100)
+    date_from: date | None = None  # created_at is stored in UTC; both ends are inclusive
+    date_to: date | None = None
+    min_score: float | None = Field(default=None, ge=0, le=1)  # model approval score
+    max_score: float | None = Field(default=None, ge=0, le=1)
+
+
+class ApplicationPage(ApplicationFilters):
+    limit: int = Field(default=25, ge=1, le=100)
+    offset: int = Field(default=0, ge=0)
+
+
+def build_where(filters: ApplicationFilters):
+    # Only fixed SQL fragments are joined here; every user value goes in as a parameter.
+    clauses, params = [], []
+    if filters.status:
+        clauses.append("COALESCE(status, 'Pending Approval') = ?")
+        params.append(filters.status)
+    if filters.applicant and filters.applicant.strip():
+        term = filters.applicant.strip()
+        # % and _ are LIKE wildcards, so escape them to search for the literal text.
+        term = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        clauses.append("applicant_name LIKE ? ESCAPE '\\'")
+        params.append(f"%{term}%")
+    if filters.date_from:
+        clauses.append("date(created_at) >= ?")
+        params.append(filters.date_from.isoformat())
+    if filters.date_to:
+        clauses.append("date(created_at) <= ?")
+        params.append(filters.date_to.isoformat())
+    if filters.min_score is not None:
+        clauses.append("confidence >= ?")
+        params.append(filters.min_score)
+    if filters.max_score is not None:
+        clauses.append("confidence <= ?")
+        params.append(filters.max_score)
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    return where, params
+
+
+def to_application(row):
+    item = dict(row)
+    item["reasons"] = json.loads(item["reasons"]) if item.get("reasons") else None
+    return item
+
+
 @app.get("/applications")
-def list_applications(officer: str = Depends(get_current_officer)):
+def list_applications(
+    query: Annotated[ApplicationPage, Query()],
+    officer: str = Depends(get_current_officer),
+):
+    where, params = build_where(query)
     conn = get_connection()
-    rows = conn.execute("SELECT * FROM applications ORDER BY id DESC").fetchall()
+    total = conn.execute(f"SELECT COUNT(*) FROM applications{where}", params).fetchone()[0]
+    rows = conn.execute(
+        f"SELECT * FROM applications{where} ORDER BY id DESC LIMIT ? OFFSET ?",
+        [*params, query.limit, query.offset],
+    ).fetchall()
+    # Dashboard totals cover all applications, not just the filtered page.
+    counts = {"Pending Approval": 0, "Approved": 0, "Rejected": 0}
+    for row in conn.execute(
+        "SELECT COALESCE(status, 'Pending Approval') AS s, COUNT(*) AS n FROM applications GROUP BY s"
+    ):
+        counts[row["s"]] = row["n"]
     conn.close()
 
-    result = []
+    return {
+        "items": [to_application(r) for r in rows],
+        "total": total,
+        "limit": query.limit,
+        "offset": query.offset,
+        "counts": counts,
+    }
+
+
+CSV_COLUMNS = [
+    "id", "created_at", "applicant_name", "gender", "married", "dependents", "education",
+    "self_employed", "property_area", "applicant_income", "coapplicant_income", "loan_amount",
+    "loan_amount_term", "credit_history", "decision", "confidence", "recommendation", "status",
+    "submitted_by", "reviewed_by", "reviewed_at", "override_reason", "summary",
+]
+
+
+def csv_safe(value):
+    # Spreadsheets run text starting with these characters as a formula ("CSV injection").
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + value
+    return value
+
+
+# Must stay above /applications/{application_id}, or "export.csv" is read as an ID.
+@app.get("/applications/export.csv")
+def export_applications(
+    filters: Annotated[ApplicationFilters, Query()],
+    officer: str = Depends(get_current_officer),
+):
+    where, params = build_where(filters)
+    conn = get_connection()
+    rows = conn.execute(f"SELECT * FROM applications{where} ORDER BY id DESC", params).fetchall()
+    log_audit(conn, officer, "export", details={
+        "rows": len(rows), "filters": filters.model_dump(mode="json", exclude_none=True)})
+    conn.commit()
+    conn.close()
+
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(CSV_COLUMNS)
     for row in rows:
-        item = dict(row)
-        item["reasons"] = json.loads(item["reasons"]) if item.get("reasons") else None
-        result.append(item)
-    return result
+        writer.writerow([csv_safe(row[c]) for c in CSV_COLUMNS])
+    return Response(
+        # The BOM makes Excel read the file as UTF-8.
+        content="﻿" + buffer.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="applications.csv"'},
+    )
+
+
+@app.get("/applications/{application_id}")
+def get_application(application_id: int, officer: str = Depends(get_current_officer)):
+    conn = get_connection()
+    row = conn.execute("SELECT * FROM applications WHERE id = ?", (application_id,)).fetchone()
+    conn.close()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Application not found")
+    return to_application(row)
 
 
 @app.patch("/applications/{application_id}/review")
