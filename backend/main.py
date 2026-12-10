@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import joblib
 import shap
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Literal
 from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -390,6 +390,68 @@ def review_application(
     conn.commit()
     conn.close()
     return {"status": "updated"}
+
+
+@app.get("/stats")
+def get_stats(
+    days: Annotated[int, Query(ge=1, le=365)] = 30,
+    officer: str = Depends(get_current_officer),
+):
+    """Overview for managers. Rates are 0-1 (or null when there is nothing to divide by)."""
+    conn = get_connection()
+    rows = conn.execute(
+        "SELECT recommendation, decision, status, reasons, date(created_at) AS day FROM applications"
+    ).fetchall()
+    conn.close()
+
+    approved = rejected = pending = overrides = 0
+    failures: dict[str, dict] = {}
+    unrecorded = 0
+    per_day: dict[str, int] = defaultdict(int)
+    for row in rows:
+        status = row["status"] or "Pending Approval"
+        if status == "Approved":
+            approved += 1
+        elif status == "Rejected":
+            rejected += 1
+        else:
+            pending += 1
+        if status in ("Approved", "Rejected"):
+            # Same override definition as review_application; older rows fall back to the model decision.
+            rec = row["recommendation"] or ("Approve" if row["decision"] == "Approved" else "Reject")
+            if status != ("Approved" if rec == "Approve" else "Rejected"):
+                overrides += 1
+        if row["day"]:
+            per_day[row["day"]] += 1
+        reasons = json.loads(row["reasons"]) if row["reasons"] else None
+        if not reasons or "rule_results" not in reasons:
+            unrecorded += 1  # submitted before per-rule results were stored
+            continue
+        for r in reasons["rule_results"]:
+            if r["passed"] is False:
+                entry = failures.setdefault(r["id"], {"id": r["id"], "title": r["title"], "count": 0})
+                entry["count"] += 1
+
+    reviewed = approved + rejected
+    today = datetime.now(timezone.utc).date()
+    series = []
+    for i in range(days - 1, -1, -1):
+        d = (today - timedelta(days=i)).isoformat()
+        series.append({"date": d, "count": per_day.get(d, 0)})
+
+    return {
+        "total": len(rows),
+        "pending": pending,
+        "approved": approved,
+        "rejected": rejected,
+        "reviewed": reviewed,
+        "approval_rate": approved / reviewed if reviewed else None,  # of reviewed applications
+        "overrides": overrides,
+        "override_rate": overrides / reviewed if reviewed else None,  # of reviewed applications
+        "rule_failures": sorted(failures.values(), key=lambda f: (-f["count"], f["id"])),
+        "rule_failures_not_recorded": unrecorded,
+        "per_day": series,  # UTC days, oldest first, zero-filled
+    }
 
 
 @app.get("/audit-log")

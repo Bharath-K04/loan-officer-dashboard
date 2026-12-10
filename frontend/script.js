@@ -60,6 +60,55 @@ function switchTab(name) {
   });
   if (name === "dashboard") loadApplications();
   if (name === "support") loadRules();
+  if (name === "analytics") loadStats();
+}
+
+const pct = (rate) => (rate == null ? "–" : `${(rate * 100).toFixed(1)}%`);
+
+async function loadStats() {
+  try {
+    const response = await fetch(`${API_URL}/stats?days=30`, {
+      headers: { "Authorization": `Bearer ${getToken()}` },
+    });
+    if (response.status === 401) {
+      showLogin();
+      return;
+    }
+    if (!response.ok) {
+      alert(`Loading analytics failed (status ${response.status}).`);
+      return;
+    }
+    const s = await response.json();
+
+    $("an-total").textContent = s.total;
+    $("an-pending").textContent = s.pending;
+    $("an-approval").textContent = pct(s.approval_rate);
+    $("an-approval-lbl").textContent = `Approval rate (${s.approved} of ${s.reviewed} reviewed)`;
+    $("an-override").textContent = pct(s.override_rate);
+    $("an-override-lbl").textContent = `Officer override rate (${s.overrides} of ${s.reviewed} reviewed)`;
+
+    const top = s.rule_failures.length ? s.rule_failures[0].count : 1;
+    $("an-failures").innerHTML = s.rule_failures.length
+      ? s.rule_failures.map((f) => `
+          <div class="fail-row">
+            <span>${esc(f.id)} · ${esc(f.title)}</span>
+            <div class="fail-track"><div class="fail-bar" style="width:${(f.count / top) * 100}%"></div></div>
+            <span>${f.count}</span>
+          </div>`).join("")
+      : '<p class="muted">No rule failures recorded.</p>';
+    $("an-failures-note").textContent = s.rule_failures_not_recorded
+      ? `${s.rule_failures_not_recorded} older application(s) have no per-rule results and are not counted.`
+      : "";
+
+    const peak = Math.max(...s.per_day.map((d) => d.count), 1);
+    $("an-chart").innerHTML = s.per_day.map((d) =>
+      `<div class="${d.count ? "" : "zero"}" style="height:${(d.count / peak) * 100}%" title="${esc(d.date)}: ${d.count}"></div>`
+    ).join("");
+    $("an-first").textContent = s.per_day[0].date;
+    $("an-last").textContent = `${s.per_day[s.per_day.length - 1].date} (peak ${peak})`;
+  } catch (error) {
+    alert("Loading analytics crashed: " + error.message);
+  }
 }
 
 document.querySelectorAll(".tab-btn").forEach((btn) => {

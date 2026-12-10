@@ -130,3 +130,46 @@ def test_export_uses_filters_neutralises_formulas_and_is_audited(client, auth_he
 
 def test_export_needs_login(client):
     assert client.get("/applications/export.csv").status_code == 401
+
+
+# ---------- stats ----------
+def stats(client, headers, **params):
+    r = client.get("/stats", params=params, headers=headers)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_stats_needs_login_and_validates_days(client, auth_headers):
+    assert client.get("/stats").status_code == 401
+    assert client.get("/stats", params={"days": 0}, headers=auth_headers).status_code == 422
+    assert client.get("/stats", params={"days": 366}, headers=auth_headers).status_code == 422
+
+
+def test_stats_counts_overrides_and_rule_failures(client, auth_headers):
+    before = stats(client, auth_headers)
+    failing = submit(client, auth_headers, "Stats Failing", Credit_History=0)  # breaks R1
+    assert failing["recommendation"] == "Reject"
+    # Approving against a "Reject" recommendation is an override (needs a reason).
+    r = client.patch(f"/applications/{failing['id']}/review",
+                     json={"officer_decision": "Approved", "reason": "Strong guarantor on file"},
+                     headers=auth_headers)
+    assert r.status_code == 200
+
+    after = stats(client, auth_headers)
+    assert after["total"] == before["total"] + 1
+    assert after["approved"] == before["approved"] + 1
+    assert after["reviewed"] == before["reviewed"] + 1
+    assert after["overrides"] == before["overrides"] + 1
+    assert 0 <= after["override_rate"] <= 1 and 0 <= after["approval_rate"] <= 1
+
+    def r1(s):
+        return next((f["count"] for f in s["rule_failures"] if f["id"] == "R1"), 0)
+    assert r1(after) == r1(before) + 1
+
+
+def test_stats_per_day_is_zero_filled_and_counts_today(client, auth_headers):
+    before = stats(client, auth_headers, days=7)
+    assert len(before["per_day"]) == 7
+    submit(client, auth_headers, "Stats Daily")
+    after = stats(client, auth_headers, days=7)
+    assert after["per_day"][-1]["count"] == before["per_day"][-1]["count"] + 1
